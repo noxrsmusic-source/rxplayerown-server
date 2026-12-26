@@ -35,31 +35,32 @@ function getBaseUrl(req) {
   return `${proto}://${host}`;
 }
 
+// H.264 (HLS) wale providers pehle, Nxsha (HEVC/DASH ho sakta hai) baad me
 const PROVIDERS = [
-  { id: 'nxsha', name: 'Nxsha', priority: 1, timeout: 45000, urls(t,q){
-      if(t==='movie') return [`https://nxsha.space/embed/movie/${q.id}`];
-      if(t==='tv') return [`https://nxsha.space/embed/tv/${q.id}/${q.s}/${q.e}`];
-      return [];
-  } },
-  { id: 'vidrift', name: 'VidRift', priority: 2, timeout: 30000, urls(t,q){
+  { id: 'vidrift', name: 'VidRift', priority: 1, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://embed.vidrift.net/embed/movie/${q.id}`];
       if(t==='tv') return [`https://embed.vidrift.net/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-  { id: 'vidnest', name: 'VidNest', priority: 3, timeout: 30000, urls(t,q){
+  { id: 'vidnest', name: 'VidNest', priority: 2, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://vidnest.pro/movie/${q.id}`,`https://vidnest.fun/movie/${q.id}`];
       if(t==='tv') return [`https://vidnest.pro/tv/${q.id}/${q.s}/${q.e}`,`https://vidnest.fun/tv/${q.id}/${q.s}/${q.e}`];
       if(t==='anime') return [`https://vidnest.pro/anime/${q.id}/${q.e}/sub`];
       return [];
   } },
-  { id: 'vidsrcbuzz', name: 'VidSrc.buzz', priority: 4, timeout: 30000, urls(t,q){
+  { id: 'vidsrcbuzz', name: 'VidSrc.buzz', priority: 3, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://vidsrc.buzz/embed/movie/${q.id}`];
       if(t==='tv') return [`https://vidsrc.buzz/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-  { id: 'moviepire', name: 'MoviePire', priority: 5, timeout: 30000, urls(t,q){
+  { id: 'moviepire', name: 'MoviePire', priority: 4, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://video.moviepire.co/embed/movie/${q.id}`];
       if(t==='tv') return [`https://video.moviepire.co/embed/tv/${q.id}/${q.s}/${q.e}`];
+      return [];
+  } },
+  { id: 'nxsha', name: 'Nxsha', priority: 5, timeout: 45000, urls(t,q){
+      if(t==='movie') return [`https://nxsha.space/embed/movie/${q.id}`];
+      if(t==='tv') return [`https://nxsha.space/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
   { id: 'zxcstream', name: 'ZXCStream', priority: 6, timeout: 12000, urls(t,q){
@@ -407,6 +408,22 @@ async function validateMPD(url, baseHeaders, cookie) {
   const text1 = await res1.text();
   if (!/<MPD[\s>]/i.test(text1)) return { ok: false, reason: 'not valid mpd' };
   if (/<ContentProtection/i.test(text1)) return { ok: false, reason: 'DRM protected (MPD)' };
+
+  // HEVC / AV1 only video ko reject karo (Chrome/Edge HW support ke bina black screen deta hai)
+  const videoSets = [...text1.matchAll(/<AdaptationSet[^>]*mimeType="video[^"]*"[^>]*>([\s\S]*?)<\/AdaptationSet>/gi)];
+  let hasSupportedVideo = false;
+  let hasAnyVideo = false;
+  for (const vs of videoSets) {
+    const codecs = (vs[1].match(/codecs="([^"]+)"/g) || []).join(' ').toLowerCase();
+    if (codecs) hasAnyVideo = true;
+    if (/avc1|vp09/.test(codecs)) {
+      hasSupportedVideo = true;
+      break;
+    }
+  }
+  if (hasAnyVideo && !hasSupportedVideo) {
+    return { ok: false, reason: 'HEVC/AV1 only video (browser unsupported)' };
+  }
 
   return { ok: true, finalUrl: res1.url || url };
 }
