@@ -1,22 +1,33 @@
+// Termux / Android pe Playwright ko linux platform dikhane ke liye (sabse pehli line)
+Object.defineProperty(process, "platform", { value: "linux" });
+
 const express = require('express');
 const cors = require('cors');
-const { chromium } = require('playwright');
+const fs = require('fs');
+const path = require('path');
 const { Readable } = require('stream');
 const crypto = require('crypto');
+
+let chromium;
+try {
+  chromium = require('playwright-core').chromium;
+} catch (e) {
+  chromium = require('playwright').chromium;
+}
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 app.set('trust proxy', 1);
 
-const PORT = 4000;
-const RESOLVE_TIMEOUT = 22000;
-const VALIDATE_FETCH_TIMEOUT = 5000;
+const PORT = process.env.PORT || 4000;
+const RESOLVE_TIMEOUT = 45000;
+const VALIDATE_FETCH_TIMEOUT = 6000;
 const MULTI_GRACE_MS = 6000;
 const CACHE_TTL = 10 * 60 * 1000;
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0';
 
-// Helper: Cloudflare tunnel / Vercel / local sabke liye sahi protocol (http/https) detect karega
+// Cloudflare tunnel / Vercel / local sabke liye sahi protocol (http/https) detect karega
 function getBaseUrl(req) {
   const host = req.headers['x-forwarded-host'] || req.headers.host;
   const protoHeader = req.headers['x-forwarded-proto'] || '';
@@ -25,35 +36,32 @@ function getBaseUrl(req) {
 }
 
 const PROVIDERS = [
-  // ===== WORKING PROVIDERS =====
-  { id: 'nxsha', name: 'Nxsha', priority: 1, timeout: 26000, urls(t,q){
+  { id: 'nxsha', name: 'Nxsha', priority: 1, timeout: 45000, urls(t,q){
       if(t==='movie') return [`https://nxsha.space/embed/movie/${q.id}`];
       if(t==='tv') return [`https://nxsha.space/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-  { id: 'vidrift', name: 'VidRift', priority: 2, urls(t,q){
+  { id: 'vidrift', name: 'VidRift', priority: 2, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://embed.vidrift.net/embed/movie/${q.id}`];
       if(t==='tv') return [`https://embed.vidrift.net/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-  { id: 'vidnest', name: 'VidNest', priority: 3, urls(t,q){
+  { id: 'vidnest', name: 'VidNest', priority: 3, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://vidnest.pro/movie/${q.id}`,`https://vidnest.fun/movie/${q.id}`];
       if(t==='tv') return [`https://vidnest.pro/tv/${q.id}/${q.s}/${q.e}`,`https://vidnest.fun/tv/${q.id}/${q.s}/${q.e}`];
       if(t==='anime') return [`https://vidnest.pro/anime/${q.id}/${q.e}/sub`];
       return [];
   } },
-  { id: 'vidsrcbuzz', name: 'VidSrc.buzz', priority: 4, urls(t,q){
+  { id: 'vidsrcbuzz', name: 'VidSrc.buzz', priority: 4, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://vidsrc.buzz/embed/movie/${q.id}`];
       if(t==='tv') return [`https://vidsrc.buzz/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-  { id: 'moviepire', name: 'MoviePire', priority: 5, urls(t,q){
+  { id: 'moviepire', name: 'MoviePire', priority: 5, timeout: 30000, urls(t,q){
       if(t==='movie') return [`https://video.moviepire.co/embed/movie/${q.id}`];
       if(t==='tv') return [`https://video.moviepire.co/embed/tv/${q.id}/${q.s}/${q.e}`];
       return [];
   } },
-
-  // ===== FAILING PROVIDERS =====
   { id: 'zxcstream', name: 'ZXCStream', priority: 6, timeout: 12000, urls(t,q){
       if(t==='movie') return [`https://zxcstream.cc/player/movie/${q.id}`];
       if(t==='tv') return [`https://zxcstream.cc/player/tv/${q.id}/${q.s}/${q.e}`];
@@ -130,8 +138,7 @@ function streamText(s) {
 }
 
 function streamHasHindi(s) {
-  const txt = streamText(s);
-  return /hindi|\bhin\b|\bhi\b/.test(txt);
+  return /hindi|\bhin\b|\bhi\b/.test(streamText(s));
 }
 
 function streamIsTamilOnly(s) {
@@ -172,31 +179,94 @@ function updateSessionCookies(session, setCookies, hostname) {
   }
 }
 
+function findChromiumExecutable() {
+  const prefix = process.env.PREFIX || '/data/data/com.termux/files/usr';
+  const candidates = [
+    path.join(prefix, 'bin', 'chromium-browser'),
+    path.join(prefix, 'bin', 'chromium'),
+    path.join(prefix, 'bin', 'chrome'),
+    path.join(prefix, 'opt', 'chromium', 'chromium'),
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  for (const p of candidates) {
+    try { if (fs.existsSync(p)) return p; } catch {}
+  }
+  return null;
+}
+
 let browserInstance = null;
+let browserPromise = null;
+
 async function getBrowser() {
   if (browserInstance && browserInstance.isConnected()) return browserInstance;
-  const args = [
-    '--autoplay-policy=no-user-gesture-required',
-    '--disable-blink-features=AutomationControlled',
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--mute-audio',
-    '--disable-popup-blocking',
-  ];
-  const attempts = [
-    { channel: 'msedge', headless: true, args },
-    { channel: 'chrome', headless: true, args },
-    { headless: true, args },
-  ];
-  for (const opt of attempts) {
+  if (browserPromise) return browserPromise;
+
+  browserPromise = (async () => {
     try {
-      browserInstance = await chromium.launch(opt);
-      console.log('Browser launched:', opt.channel || 'bundled chromium');
-      return browserInstance;
-    } catch (e) {}
-  }
-  throw new Error('No browser could be launched');
+      const args = [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--no-zygote',
+        '--disable-gpu',
+        '--blink-settings=imagesEnabled=false',
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-blink-features=AutomationControlled',
+        '--mute-audio',
+        '--disable-popup-blocking',
+      ];
+
+      const execPath = findChromiumExecutable();
+      console.log('Detected Chromium:', execPath || 'not found (will try channels/default)');
+
+      if (execPath) {
+        try {
+          browserInstance = await chromium.launch({
+            executablePath: execPath,
+            headless: true,
+            args,
+          });
+          console.log('Browser launched:', execPath);
+          browserInstance.on('disconnected', () => { browserInstance = null; });
+          return browserInstance;
+        } catch (e1) {
+          console.log('Normal launch failed, trying --single-process...', e1.message);
+          browserInstance = await chromium.launch({
+            executablePath: execPath,
+            headless: true,
+            args: [...args, '--single-process'],
+          });
+          console.log('Browser launched (single-process):', execPath);
+          browserInstance.on('disconnected', () => { browserInstance = null; });
+          return browserInstance;
+        }
+      }
+
+      const attempts = [
+        { channel: 'msedge', headless: true, args },
+        { channel: 'chrome', headless: true, args },
+        { headless: true, args },
+      ];
+      for (const opt of attempts) {
+        try {
+          browserInstance = await chromium.launch(opt);
+          console.log('Browser launched:', opt.channel || 'bundled chromium');
+          browserInstance.on('disconnected', () => { browserInstance = null; });
+          return browserInstance;
+        } catch (e) {}
+      }
+      throw new Error('No browser could be launched');
+    } finally {
+      browserPromise = null;
+    }
+  })();
+
+  return browserPromise;
 }
 
 function isStreamCandidate(url, ct = '') {
@@ -247,11 +317,7 @@ function extractStreamsFromJsonText(text, baseUrl = '') {
               let kind = 'hls';
               if (/\.mpd(\?|$)/i.test(abs)) kind = 'dash';
               else if (/\.(mp4|mkv|webm)(\?|$)/i.test(abs) && !/\.m3u8/i.test(abs)) kind = 'mp4';
-              results.push({
-                url: abs,
-                kind,
-                label: String(label || inferred || '').trim()
-              });
+              results.push({ url: abs, kind, label: String(label || inferred || '').trim() });
             }
           }
         } else if (v && typeof v === 'object') {
@@ -342,8 +408,7 @@ async function validateMPD(url, baseHeaders, cookie) {
   if (!/<MPD[\s>]/i.test(text1)) return { ok: false, reason: 'not valid mpd' };
   if (/<ContentProtection/i.test(text1)) return { ok: false, reason: 'DRM protected (MPD)' };
 
-  const finalUrl = res1.url || url;
-  return { ok: true, finalUrl };
+  return { ok: true, finalUrl: res1.url || url };
 }
 
 async function validateM3U8(url, baseHeaders, cookie) {
@@ -505,6 +570,10 @@ async function validateCandidate(candidate, cookies) {
 
   const r = await fetchWithModes(candidate.streamUrl, baseHeaders, cookieHdr);
   if (!r || !r.res.ok) return { ok: false, reason: 'http fail' };
+  const _ct = (r.res.headers.get('content-type') || '').toLowerCase();
+  if (_ct.includes('text/html') || _ct.includes('application/json')) {
+    return { ok: false, reason: 'not media (html/json)' };
+  }
   return { ok: true, finalUrl: r.res.url || candidate.streamUrl };
 }
 
@@ -538,6 +607,16 @@ async function sniffProviderUrl(provider, targetUrl, timeoutMs) {
   });
 
   const page = await context.newPage();
+
+  // Phone CPU/RAM bachane ke liye images, fonts, stylesheets block karo
+  await page.route('**/*', (route) => {
+    const rt = route.request().resourceType();
+    if (rt === 'image' || rt === 'font' || rt === 'stylesheet') {
+      return route.abort().catch(() => {});
+    }
+    return route.continue().catch(() => {});
+  }).catch(() => {});
+
   const validStreams = [];
   const validSubtitles = [];
   const seenStreamUrls = new Set();
@@ -583,13 +662,10 @@ async function sniffProviderUrl(provider, targetUrl, timeoutMs) {
 
     let inferred = label || inferLabelFromUrl(url) || '';
     if (activeLabelHint) {
-      if (!inferred) {
-        inferred = activeLabelHint;
-      } else if (!inferred.toLowerCase().includes(activeLabelHint.toLowerCase()) && !activeLabelHint.toLowerCase().includes(inferred.toLowerCase())) {
+      if (!inferred) inferred = activeLabelHint;
+      else if (!inferred.toLowerCase().includes(activeLabelHint.toLowerCase()) && !activeLabelHint.toLowerCase().includes(inferred.toLowerCase())) {
         inferred = `${activeLabelHint} - ${inferred}`;
-      } else {
-        inferred = activeLabelHint;
-      }
+      } else inferred = activeLabelHint;
     }
 
     const cand = {
@@ -697,7 +773,7 @@ async function sniffProviderUrl(provider, targetUrl, timeoutMs) {
 
   try {
     console.log(`[${provider.id}] opening ${targetUrl} (timeout ${effectiveTimeout}ms)`);
-    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(effectiveTimeout, 10000) }).catch(() => {});
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(effectiveTimeout, 12000) }).catch(() => {});
 
     let lastClick = 0;
     let lastExtraAttempt = 0;
@@ -898,7 +974,7 @@ app.get('/api/resolve', async (req, res) => {
     const audio = String(req.query.audio || 'hindi');
     const forceProvider = req.query.provider ? String(req.query.provider) : null;
     const nocache = req.query.nocache === '1';
-    const timeout = Math.min(26000, Math.max(6000, parseInt(req.query.timeout || String(RESOLVE_TIMEOUT), 10)));
+    const timeout = Math.min(45000, Math.max(6000, parseInt(req.query.timeout || String(RESOLVE_TIMEOUT), 10)));
 
     if (!/^\d+$/.test(id)) return res.status(400).json({ ok: false, error: 'valid numeric id required' });
 
@@ -909,7 +985,6 @@ app.get('/api/resolve', async (req, res) => {
     const q = { id, s: season, e: episode, audio };
     let providers = PROVIDERS.slice().sort((a, b) => a.priority - b.priority);
     if (forceProvider) providers = providers.filter(p => p.id === forceProvider);
-
     if (!providers.length) return res.status(404).json({ ok: false, error: 'unknown provider' });
 
     let winner = null;
@@ -938,7 +1013,6 @@ app.get('/api/resolve', async (req, res) => {
     const sid = crypto.randomUUID();
     sessions.set(sid, { cookies: winner.cookies || [], referer: winner.headers?.referer || '', origin: winner.headers?.origin || '' });
 
-    // 🔥 Dynamic HTTPS/HTTP base URL (Cloudflare Tunnel fix)
     const baseUrl = getBaseUrl(req);
 
     const makeProxy = (streamUrl, ref, origin) => {
@@ -1038,36 +1112,22 @@ function rewriteMPD(text, baseUrl, dashBase) {
       const decoded = String(u).replace(/&amp;/g, '&');
       const abs = new URL(decoded, base).href;
       return `${dashBase}${abs}`;
-    } catch {
-      return u;
-    }
+    } catch { return u; }
   };
 
   const escapeXmlText = (s) => String(s).replace(/&/g, '&amp;');
   const escapeXmlAttr = (s) => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
 
-  out = out.replace(/<BaseURL>([^<]+)<\/BaseURL>/gi, (match, u) => {
-    const proxied = resolveToDashProxy(u.trim());
-    return `<BaseURL>${escapeXmlText(proxied)}</BaseURL>`;
-  });
-
-  out = out.replace(/<Location>([^<]+)<\/Location>/gi, (match, u) => {
-    const proxied = resolveToDashProxy(u.trim());
-    return `<Location>${escapeXmlText(proxied)}</Location>`;
-  });
+  out = out.replace(/<BaseURL>([^<]+)<\/BaseURL>/gi, (match, u) => `<BaseURL>${escapeXmlText(resolveToDashProxy(u.trim()))}</BaseURL>`);
+  out = out.replace(/<Location>([^<]+)<\/Location>/gi, (match, u) => `<Location>${escapeXmlText(resolveToDashProxy(u.trim()))}</Location>`);
 
   const attrRe = /\b(media|initialization|index|sourceURL|bitstreamSwitching)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
   out = out.replace(attrRe, (match, attr, dqVal, sqVal) => {
     const val = dqVal !== undefined ? dqVal : sqVal;
     if (!val) return match;
     const trimmed = val.trim();
-
-    if (!/^(https?:)?\/\//i.test(trimmed) && !trimmed.startsWith('/')) {
-      return match;
-    }
-
-    const proxied = resolveToDashProxy(trimmed);
-    return `${attr}="${escapeXmlAttr(proxied)}"`;
+    if (!/^(https?:)?\/\//i.test(trimmed) && !trimmed.startsWith('/')) return match;
+    return `${attr}="${escapeXmlAttr(resolveToDashProxy(trimmed))}"`;
   });
 
   return out;
@@ -1093,6 +1153,10 @@ app.use('/dash', (req, res, next) => {
 });
 
 app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS');
+
   const raw = req.originalUrl || req.url || '';
   const dashIdx = raw.indexOf('/dash/');
   if (dashIdx === -1) return res.status(400).send('bad dash proxy url');
@@ -1102,17 +1166,14 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
   if (slashIdx === -1) return res.status(400).send('bad dash proxy url');
 
   const sid = afterDash.slice(0, slashIdx);
-  let upstreamStr = afterDash.slice(slashIdx + 1);
-
-  upstreamStr = upstreamStr.replace(/&amp;/g, '&');
+  let upstreamStr = afterDash.slice(slashIdx + 1).replace(/&amp;/g, '&');
 
   let targetUrl;
   try {
     targetUrl = new URL(upstreamStr);
   } catch {
     try {
-      upstreamStr = decodeURIComponent(upstreamStr);
-      upstreamStr = upstreamStr.replace(/&amp;/g, '&');
+      upstreamStr = decodeURIComponent(upstreamStr).replace(/&amp;/g, '&');
       targetUrl = new URL(upstreamStr);
     } catch {
       return res.status(400).send('bad upstream url');
@@ -1168,7 +1229,6 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
 
     if (isMPD) {
       const text = await upstream.text();
-      // 🔥 Dynamic HTTPS/HTTP dashBase (Cloudflare Tunnel fix)
       const dashBase = `${getBaseUrl(req)}/dash/${sid}/`;
       const rewritten = rewriteMPD(text, finalUrl, dashBase);
       res.writeHead(200, {
@@ -1185,10 +1245,7 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
       'Cache-Control': 'no-store',
     };
 
-    ['content-type', 'content-range', 'accept-ranges'].forEach(h => {
-      const v = upstream.headers.get(h);
-      if (v) outHeaders[h] = v;
-    });
+    ['content-type', 'content-range', 'accept-ranges'].forEach(h => { const v = upstream.headers.get(h); if (v) outHeaders[h] = v; });
     const cl = upstream.headers.get('content-length');
     if (cl) outHeaders['content-length'] = cl;
 
@@ -1198,10 +1255,9 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
       const nodeStream = Readable.fromWeb(upstream.body);
       nodeStream.on('error', () => { try { res.end(); } catch {} });
       nodeStream.pipe(res);
-    } else {
-      res.end();
-    }
+    } else res.end();
   } catch (e) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.status(502).send('dash proxy error: ' + e.message);
   }
 });
@@ -1212,6 +1268,10 @@ app.options('/api/proxy', (req, res) => {
 });
 
 app.get('/api/proxy', async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS');
+
   const sid = req.query.sid;
   const target = req.query.url;
   const qRef = req.query.ref || '';
@@ -1270,7 +1330,6 @@ app.get('/api/proxy', async (req, res) => {
     const looksM3U8 = /\.m3u8(\?|$)/i.test(finalUrl) || ct.includes('mpegurl') || ct.includes('x-mpegurl');
     if (looksM3U8) {
       const text = await upstream.text();
-      // 🔥 Dynamic HTTPS/HTTP proxyBase
       const proxyBase = `${baseUrl}/api/proxy`;
       const rewritten = rewriteM3U8(text, finalUrl, proxyBase, sid, qRef, qOrigin);
       res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
@@ -1280,7 +1339,6 @@ app.get('/api/proxy', async (req, res) => {
     const looksMPD = /\.mpd(\?|$)/i.test(finalUrl) || ct.includes('dash+xml');
     if (looksMPD) {
       const text = await upstream.text();
-      // 🔥 Dynamic HTTPS/HTTP dashBase
       const dashBase = `${baseUrl}/dash/${sid}/`;
       const rewritten = rewriteMPD(text, finalUrl, dashBase);
       res.writeHead(200, { 'Content-Type': 'application/dash+xml; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
@@ -1307,15 +1365,13 @@ app.get('/api/proxy', async (req, res) => {
       nodeStream.pipe(res);
     } else res.end();
   } catch (e) {
+    res.setHeader('Access-Control-Allow-Origin', '*');
     res.status(502).send('proxy error: ' + e.message);
   }
 });
 
 app.get('/health', (req, res) => res.json({ ok: true }));
-
-app.get('/', (req, res) => {
-  res.send('RX Player Backend is running. Use /health or /api/resolve endpoints.');
-});
+app.get('/', (req, res) => res.send('RX Player Backend is running. Use /health or /api/resolve endpoints.'));
 
 app.listen(PORT, () => {
   console.log(`Backend running: http://localhost:${PORT}`);
