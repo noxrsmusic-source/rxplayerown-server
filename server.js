@@ -202,8 +202,34 @@ function findChromiumExecutable() {
 
 let browserInstance = null;
 let browserPromise = null;
+let browserIdleTimer = null;
+let activeResolves = 0;
+
+function cancelBrowserClose() {
+  if (browserIdleTimer) {
+    clearTimeout(browserIdleTimer);
+    browserIdleTimer = null;
+  }
+}
+
+function scheduleBrowserClose(delay = 15000) {
+  cancelBrowserClose();
+  if (activeResolves > 0) return;
+  browserIdleTimer = setTimeout(async () => {
+    browserIdleTimer = null;
+    if (activeResolves > 0) return;
+    try {
+      if (browserInstance) {
+        await browserInstance.close();
+        browserInstance = null;
+        console.log('Browser closed (idle) to save phone RAM/CPU');
+      }
+    } catch {}
+  }, delay);
+}
 
 async function getBrowser() {
+  cancelBrowserClose();
   if (browserInstance && browserInstance.isConnected()) return browserInstance;
   if (browserPromise) return browserPromise;
 
@@ -220,6 +246,19 @@ async function getBrowser() {
         '--disable-blink-features=AutomationControlled',
         '--mute-audio',
         '--disable-popup-blocking',
+        '--disable-background-networking',
+        '--disable-sync',
+        '--disable-default-apps',
+        '--disable-extensions',
+        '--disable-component-update',
+        '--no-first-run',
+        '--disable-breakpad',
+        '--disable-crash-reporter',
+        '--disable-translate',
+        '--disable-domain-reliability',
+        '--metrics-recording-only',
+        '--renderer-process-limit=1',
+        '--js-flags=--max-old-space-size=256',
       ];
 
       const execPath = findChromiumExecutable();
@@ -390,7 +429,7 @@ async function fetchWithModes(url, baseHeaders, cookie, modesCount = 4) {
     try {
       const res = await fetchWithTimeout(url, { method: 'GET', headers, redirect: 'follow' }, VALIDATE_FETCH_TIMEOUT);
       if ([401, 403, 404].includes(res.status)) {
-        try { await res.text(); } catch {}
+        try { await res.body?.cancel(); } catch {}
         continue;
       }
       return { res, mode };
@@ -410,13 +449,14 @@ async function validateMPD(url, baseHeaders, cookie) {
   if (/<ContentProtection/i.test(text1)) return { ok: false, reason: 'DRM protected (MPD)' };
 
   // HEVC / AV1 only video ko reject karo (Chrome/Edge HW support ke bina black screen deta hai)
-  const videoSets = [...text1.matchAll(/<AdaptationSet[^>]*mimeType="video[^"]*"[^>]*>([\s\S]*?)<\/AdaptationSet>/gi)];
+  const videoSets = [...text1.matchAll(/<AdaptationSet[^>]*mimeType=["']video[^"']*["'][^>]*>([\s\S]*?)<\/AdaptationSet>/gi)];
   let hasSupportedVideo = false;
   let hasAnyVideo = false;
   for (const vs of videoSets) {
-    const codecs = (vs[1].match(/codecs="([^"]+)"/g) || []).join(' ').toLowerCase();
+    const block = (vs[0] || '') + ' ' + (vs[1] || '');
+    const codecs = (block.match(/codecs=["']([^"']+)["']/g) || []).join(' ').toLowerCase();
     if (codecs) hasAnyVideo = true;
-    if (/avc1|vp09/.test(codecs)) {
+    if (/avc1|avc3|vp09/.test(codecs)) {
       hasSupportedVideo = true;
       break;
     }
@@ -982,7 +1022,72 @@ async function sniffProviderUrl(provider, targetUrl, timeoutMs) {
   }
 }
 
+// Cache se ya fresh winner se current tunnel URL ke saath response banao
+function buildResolvedResponse(winner, req) {
+  const sid = crypto.randomUUID();
+  sessions.set(sid, {
+    cookies: winner.cookies || [],
+    referer: winner.headers?.referer || '',
+    origin: winner.headers?.origin || '',
+  });
+
+  const baseUrl = getBaseUrl(req);
+
+  const makeProxy = (streamUrl, ref, origin) => {
+    const params = new URLSearchParams({ sid, url: streamUrl });
+    if (ref) params.set('ref', ref);
+    if (origin) params.set('origin', origin);
+    return `${baseUrl}/api/proxy?${params.toString()}`;
+  };
+  const makeDashProxy = (streamUrl) => `${baseUrl}/dash/${sid}/${streamUrl}`;
+
+  const streamsOut = winner.streams.map((s, idx) => {
+    const finalU = s.finalUrl || s.streamUrl;
+    const lbl = s.label || inferLabelFromUrl(finalU) || (s.hlsAudioTracks && s.hlsAudioTracks.length > 1 ? 'Multi-audio' : `Source ${idx + 1}`);
+    const audioText = (s.hlsAudioTracks || []).map(t => `${t.name || ''} ${t.language || ''}`).join(' ');
+    const combined = `${lbl} ${audioText}`.toLowerCase();
+    return {
+      id: `${winner.provider}-${idx}`,
+      label: lbl,
+      language: /hindi|\bhin\b|\bhi\b/.test(combined) ? 'hi' : /english|\ben\b/.test(combined) ? 'en' : /tamil|\bta\b/.test(combined) ? 'ta' : '',
+      kind: s.kind,
+      streamUrl: finalU,
+      proxyUrl: s.kind === 'dash' ? makeDashProxy(finalU) : makeProxy(finalU, s.headers?.referer, s.headers?.origin),
+      hlsAudioTracks: s.hlsAudioTracks || [],
+    };
+  });
+
+  const subsOut = winner.subtitles.map((s, idx) => ({
+    id: `${winner.provider}-sub-${idx}`,
+    label: s.label || `Subtitle ${idx + 1}`,
+    lang: s.label ? s.label.slice(0, 2).toLowerCase() : 'en',
+    subtitleUrl: s.subtitleUrl,
+    proxyUrl: makeProxy(s.subtitleUrl, s.headers?.referer, s.headers?.origin),
+  }));
+
+  const finalPrimaryUrl = winner.finalUrl || winner.streamUrl;
+  const primaryProxy = winner.kind === 'dash'
+    ? makeDashProxy(finalPrimaryUrl)
+    : makeProxy(finalPrimaryUrl, winner.headers?.referer, winner.headers?.origin);
+
+  return {
+    ok: true,
+    sid,
+    provider: winner.provider,
+    providerName: winner.providerName,
+    kind: winner.kind,
+    streamUrl: finalPrimaryUrl,
+    proxyUrl: primaryProxy,
+    streams: streamsOut,
+    subtitles: subsOut,
+    hlsAudioTracks: winner.hlsAudioTracks || [],
+    hlsSubtitleTracks: winner.hlsSubtitleTracks || [],
+  };
+}
+
 app.get('/api/resolve', async (req, res) => {
+  activeResolves++;
+  cancelBrowserClose();
   try {
     const type = String(req.query.type || 'movie');
     const id = String(req.query.id || '').trim();
@@ -996,8 +1101,10 @@ app.get('/api/resolve', async (req, res) => {
     if (!/^\d+$/.test(id)) return res.status(400).json({ ok: false, error: 'valid numeric id required' });
 
     const cacheKey = `${type}:${id}:${season}:${episode}:${audio}:${forceProvider || 'auto'}`;
-    const cached = getCached(cacheKey);
-    if (cached && !nocache) return res.json({ ...cached, cached: true });
+    const cachedWinner = getCached(cacheKey);
+    if (cachedWinner && !nocache) {
+      return res.json({ ...buildResolvedResponse(cachedWinner, req), cached: true });
+    }
 
     const q = { id, s: season, e: episode, audio };
     let providers = PROVIDERS.slice().sort((a, b) => a.priority - b.priority);
@@ -1027,69 +1134,19 @@ app.get('/api/resolve', async (req, res) => {
       });
     }
 
-    const sid = crypto.randomUUID();
-    sessions.set(sid, { cookies: winner.cookies || [], referer: winner.headers?.referer || '', origin: winner.headers?.origin || '' });
-
-    const baseUrl = getBaseUrl(req);
-
-    const makeProxy = (streamUrl, ref, origin) => {
-      const params = new URLSearchParams({ sid, url: streamUrl });
-      if (ref) params.set('ref', ref);
-      if (origin) params.set('origin', origin);
-      return `${baseUrl}/api/proxy?${params.toString()}`;
-    };
-    const makeDashProxy = (streamUrl) => `${baseUrl}/dash/${sid}/${streamUrl}`;
-
-    const streamsOut = winner.streams.map((s, idx) => {
-      const finalU = s.finalUrl || s.streamUrl;
-      const lbl = s.label || inferLabelFromUrl(finalU) || (s.hlsAudioTracks && s.hlsAudioTracks.length > 1 ? 'Multi-audio' : `Source ${idx + 1}`);
-      const audioText = (s.hlsAudioTracks || []).map(t => `${t.name || ''} ${t.language || ''}`).join(' ');
-      const combined = `${lbl} ${audioText}`.toLowerCase();
-      return {
-        id: `${winner.provider}-${idx}`,
-        label: lbl,
-        language: /hindi|\bhin\b|\bhi\b/.test(combined) ? 'hi' : /english|\ben\b/.test(combined) ? 'en' : /tamil|\bta\b/.test(combined) ? 'ta' : '',
-        kind: s.kind,
-        streamUrl: finalU,
-        proxyUrl: s.kind === 'dash' ? makeDashProxy(finalU) : makeProxy(finalU, s.headers?.referer, s.headers?.origin),
-        hlsAudioTracks: s.hlsAudioTracks || [],
-      };
-    });
-
-    const subsOut = winner.subtitles.map((s, idx) => ({
-      id: `${winner.provider}-sub-${idx}`,
-      label: s.label || `Subtitle ${idx + 1}`,
-      lang: s.label ? s.label.slice(0, 2).toLowerCase() : 'en',
-      subtitleUrl: s.subtitleUrl,
-      proxyUrl: makeProxy(s.subtitleUrl, s.headers?.referer, s.headers?.origin),
-    }));
-
-    const finalPrimaryUrl = winner.finalUrl || winner.streamUrl;
-    const primaryProxy = winner.kind === 'dash' ? makeDashProxy(finalPrimaryUrl) : makeProxy(finalPrimaryUrl, winner.headers?.referer, winner.headers?.origin);
-
-    const responseData = {
-      ok: true,
-      sid,
-      provider: winner.provider,
-      providerName: winner.providerName,
-      kind: winner.kind,
-      streamUrl: finalPrimaryUrl,
-      proxyUrl: primaryProxy,
-      streams: streamsOut,
-      subtitles: subsOut,
-      hlsAudioTracks: winner.hlsAudioTracks || [],
-      hlsSubtitleTracks: winner.hlsSubtitleTracks || [],
-    };
-
-    setCached(cacheKey, responseData);
+    // Cache me sirf raw winner rakho; proxy URLs har request pe current req host se banenge
+    setCached(cacheKey, winner);
     if (!forceProvider) {
       const pKey = `${type}:${id}:${season}:${episode}:${audio}:${winner.provider}`;
-      setCached(pKey, responseData);
+      setCached(pKey, winner);
     }
 
-    res.json(responseData);
+    res.json(buildResolvedResponse(winner, req));
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
+  } finally {
+    activeResolves = Math.max(0, activeResolves - 1);
+    if (activeResolves === 0) scheduleBrowserClose(15000);
   }
 });
 
@@ -1174,46 +1231,55 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS');
 
-  const raw = req.originalUrl || req.url || '';
-  const dashIdx = raw.indexOf('/dash/');
-  if (dashIdx === -1) return res.status(400).send('bad dash proxy url');
+  const clientAbort = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      try { clientAbort.abort(); } catch {}
+    }
+  };
+  res.on('close', onResClose);
 
-  const afterDash = raw.slice(dashIdx + 6);
-  const slashIdx = afterDash.indexOf('/');
-  if (slashIdx === -1) return res.status(400).send('bad dash proxy url');
-
-  const sid = afterDash.slice(0, slashIdx);
-  let upstreamStr = afterDash.slice(slashIdx + 1).replace(/&amp;/g, '&');
-
-  let targetUrl;
   try {
-    targetUrl = new URL(upstreamStr);
-  } catch {
+    const raw = req.originalUrl || req.url || '';
+    const dashIdx = raw.indexOf('/dash/');
+    if (dashIdx === -1) return res.status(400).send('bad dash proxy url');
+
+    const afterDash = raw.slice(dashIdx + 6);
+    const slashIdx = afterDash.indexOf('/');
+    if (slashIdx === -1) return res.status(400).send('bad dash proxy url');
+
+    const sid = afterDash.slice(0, slashIdx);
+    let upstreamStr = afterDash.slice(slashIdx + 1).replace(/&amp;/g, '&');
+
+    let targetUrl;
     try {
-      upstreamStr = decodeURIComponent(upstreamStr).replace(/&amp;/g, '&');
       targetUrl = new URL(upstreamStr);
     } catch {
-      return res.status(400).send('bad upstream url');
+      try {
+        upstreamStr = decodeURIComponent(upstreamStr).replace(/&amp;/g, '&');
+        targetUrl = new URL(upstreamStr);
+      } catch {
+        return res.status(400).send('bad upstream url');
+      }
     }
-  }
-  if (!/^https?:$/i.test(targetUrl.protocol)) return res.status(400).send('invalid protocol');
+    if (!/^https?:$/i.test(targetUrl.protocol)) return res.status(400).send('invalid protocol');
 
-  const session = sid ? sessions.get(sid) : null;
-  const cookieHdr = buildCookieHeader(session?.cookies || [], targetUrl.href);
+    const session = sid ? sessions.get(sid) : null;
+    const cookieHdr = buildCookieHeader(session?.cookies || [], targetUrl.href);
 
-  const baseHeaders = {
-    'user-agent': UA,
-    'accept': '*/*',
-    'accept-language': 'en-US,en;q=0.9,hi;q=0.8',
-    'referer': session?.referer || targetUrl.origin + '/',
-  };
-  if (session?.origin) baseHeaders['origin'] = session.origin;
+    const baseHeaders = {
+      'user-agent': UA,
+      'accept': '*/*',
+      'accept-language': 'en-US,en;q=0.9,hi;q=0.8',
+      'referer': session?.referer || targetUrl.origin + '/',
+    };
+    if (session?.origin) baseHeaders['origin'] = session.origin;
 
-  try {
     let upstream = null;
     let lastStatus = 502;
 
     for (let mode = 0; mode < 4; mode++) {
+      if (clientAbort.signal.aborted) return;
       const headers = { ...baseHeaders, 'accept-encoding': 'identity' };
       if (mode === 1) { headers['referer'] = targetUrl.origin + '/'; headers['origin'] = targetUrl.origin; }
       else if (mode === 2) { delete headers['origin']; headers['referer'] = targetUrl.origin + '/'; }
@@ -1221,10 +1287,14 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
       if (cookieHdr) headers['cookie'] = cookieHdr;
       if (req.headers.range) headers['range'] = req.headers.range;
 
-      const resFetch = await fetch(targetUrl.href, { method: 'GET', headers, redirect: 'follow' });
+      const resFetch = await fetch(targetUrl.href, { method: 'GET', headers, redirect: 'follow', signal: clientAbort.signal });
       lastStatus = resFetch.status;
-      if (![401, 403, 404].includes(resFetch.status)) { upstream = resFetch; break; }
-      try { await resFetch.arrayBuffer(); } catch {}
+      if ([401, 403, 404].includes(resFetch.status)) {
+        try { await resFetch.body?.cancel(); } catch {}
+        continue;
+      }
+      upstream = resFetch;
+      break;
     }
 
     if (!upstream) {
@@ -1266,16 +1336,22 @@ app.get(/^\/dash\/([^/]+)\/(.+)$/, async (req, res) => {
     const cl = upstream.headers.get('content-length');
     if (cl) outHeaders['content-length'] = cl;
 
+    if (clientAbort.signal.aborted || res.writableEnded) return;
     res.writeHead(upstream.status, outHeaders);
 
     if (upstream.body) {
-      const nodeStream = Readable.fromWeb(upstream.body);
+      const nodeStream = Readable.fromWeb(upstream.body, { highWaterMark: 1024 * 1024 });
       nodeStream.on('error', () => { try { res.end(); } catch {} });
+      res.on('close', () => { try { nodeStream.destroy(); } catch {} });
       nodeStream.pipe(res);
     } else res.end();
   } catch (e) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.status(502).send('dash proxy error: ' + e.message);
+    if (!clientAbort.signal.aborted && !res.headersSent) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.status(502).send('dash proxy error: ' + e.message);
+    }
+  } finally {
+    res.off('close', onResClose);
   }
 });
 
@@ -1289,31 +1365,40 @@ app.get('/api/proxy', async (req, res) => {
   res.setHeader('Access-Control-Allow-Headers', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,HEAD,OPTIONS');
 
-  const sid = req.query.sid;
-  const target = req.query.url;
-  const qRef = req.query.ref || '';
-  const qOrigin = req.query.origin || '';
-  if (!target) return res.status(400).send('url required');
-
-  let targetUrl;
-  try { targetUrl = new URL(target); } catch { return res.status(400).send('bad url'); }
-
-  const session = sid ? sessions.get(sid) : null;
-  const cookieHdr = buildCookieHeader(session?.cookies || [], targetUrl.href);
-
-  const baseHeaders = {
-    'user-agent': UA,
-    'accept': '*/*',
-    'accept-language': 'en-US,en;q=0.9,hi;q=0.8',
-    'referer': qRef || session?.referer || targetUrl.origin + '/',
+  const clientAbort = new AbortController();
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      try { clientAbort.abort(); } catch {}
+    }
   };
-  if (qOrigin || session?.origin) baseHeaders['origin'] = qOrigin || session.origin;
+  res.on('close', onResClose);
 
   try {
+    const sid = req.query.sid;
+    const target = req.query.url;
+    const qRef = req.query.ref || '';
+    const qOrigin = req.query.origin || '';
+    if (!target) return res.status(400).send('url required');
+
+    let targetUrl;
+    try { targetUrl = new URL(target); } catch { return res.status(400).send('bad url'); }
+
+    const session = sid ? sessions.get(sid) : null;
+    const cookieHdr = buildCookieHeader(session?.cookies || [], targetUrl.href);
+
+    const baseHeaders = {
+      'user-agent': UA,
+      'accept': '*/*',
+      'accept-language': 'en-US,en;q=0.9,hi;q=0.8',
+      'referer': qRef || session?.referer || targetUrl.origin + '/',
+    };
+    if (qOrigin || session?.origin) baseHeaders['origin'] = qOrigin || session.origin;
+
     let upstream = null;
     let lastStatus = 502;
 
     for (let mode = 0; mode < 4; mode++) {
+      if (clientAbort.signal.aborted) return;
       const headers = { ...baseHeaders, 'accept-encoding': 'identity' };
       if (mode === 1) { headers['referer'] = targetUrl.origin + '/'; headers['origin'] = targetUrl.origin; }
       else if (mode === 2) { delete headers['origin']; headers['referer'] = targetUrl.origin + '/'; }
@@ -1321,10 +1406,14 @@ app.get('/api/proxy', async (req, res) => {
       if (cookieHdr) headers['cookie'] = cookieHdr;
       if (req.headers.range) headers['range'] = req.headers.range;
 
-      const resFetch = await fetch(targetUrl.href, { method: 'GET', headers, redirect: 'follow' });
+      const resFetch = await fetch(targetUrl.href, { method: 'GET', headers, redirect: 'follow', signal: clientAbort.signal });
       lastStatus = resFetch.status;
-      if (![401, 403, 404].includes(resFetch.status)) { upstream = resFetch; break; }
-      try { await resFetch.arrayBuffer(); } catch {}
+      if ([401, 403, 404].includes(resFetch.status)) {
+        try { await resFetch.body?.cancel(); } catch {}
+        continue;
+      }
+      upstream = resFetch;
+      break;
     }
 
     if (!upstream) {
@@ -1375,15 +1464,22 @@ app.get('/api/proxy', async (req, res) => {
     const cl = upstream.headers.get('content-length');
     if (cl) outHeaders['content-length'] = cl;
 
+    if (clientAbort.signal.aborted || res.writableEnded) return;
     res.writeHead(upstream.status, outHeaders);
+
     if (upstream.body) {
-      const nodeStream = Readable.fromWeb(upstream.body);
+      const nodeStream = Readable.fromWeb(upstream.body, { highWaterMark: 1024 * 1024 });
       nodeStream.on('error', () => { try { res.end(); } catch {} });
+      res.on('close', () => { try { nodeStream.destroy(); } catch {} });
       nodeStream.pipe(res);
     } else res.end();
   } catch (e) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.status(502).send('proxy error: ' + e.message);
+    if (!clientAbort.signal.aborted && !res.headersSent) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.status(502).send('proxy error: ' + e.message);
+    }
+  } finally {
+    res.off('close', onResClose);
   }
 });
 
